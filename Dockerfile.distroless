@@ -1,18 +1,65 @@
-FROM alpine as builder
-ENV version=v2.33.2
-ARG ARCH
-ENV arch=$ARCH
-RUN apk update \
-  && apk add curl \
-  && mkdir /verysync \
-  && curl -o /verysync/verysync-linux-${arch}-${version}.tar.gz http://dl.verysync.com/releases/${version}/verysync-linux-${arch}-${version}.tar.gz \
-  && tar -xvf /verysync/verysync-linux-${arch}-${version}.tar.gz -C /verysync/
+# syntax=docker/dockerfile:1
+#
+# Build context must contain vsprivacy.py and runtime-helper/ (next to this
+# Dockerfile).
+#
+# Example:
+#   docker build --build-arg version=v2.33.2 --build-arg ARCH=amd64 -t verysync:privacy .
+#
+# The final image is distroless.  Python is used only in the build stages; a
+# static Go helper provides runtime config decoys, pre-start panic sanitizing,
+# the local usage proxy, and the verysync supervisor.
+
+FROM alpine AS builder
+ARG version=v2.33.2
+ARG ARCH=amd64
+ENV version=${version}
+ENV arch=${ARCH}
+RUN set -eux; \
+    [ "$arch" = "amd64" ] || { echo "vsprivacy.py currently supports linux-amd64 only" >&2; exit 1; }; \
+    apk update; \
+    apk add curl; \
+    mkdir /verysync; \
+    curl -fL --retry 3 -o /verysync/verysync-linux-${arch}-${version}.tar.gz \
+      http://dl.verysync.com/releases/${version}/verysync-linux-${arch}-${version}.tar.gz; \
+    tar -xvf /verysync/verysync-linux-${arch}-${version}.tar.gz -C /verysync/; \
+    cp /verysync/verysync-linux-*-*/verysync /verysync/verysync; \
+    chmod 0755 /verysync/verysync
 RUN mkdir -p /data/.config
 
-FROM gcr.io/distroless/static-debian13
+# Static runtime helper.  CGO is disabled so the binary runs in distroless.
+FROM golang:1.23.10-alpine AS runtime-helper
+WORKDIR /src
+COPY runtime-helper/ /src/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local \
+    go build -trimpath -buildvcs=false -ldflags="-s -w" \
+      -o /out/vsprivacy-runtime .
+
+# This stage only rewrites the binary.  Per-folder config decoys and the
+# pre-start panic sanitizer are applied by the runtime helper in the final
+# image, so the default crash mode can be "sanitized".
+FROM python:3.12-alpine AS patcher
+ARG CRASH_STACK_MODE=sanitized
+RUN python3 -m pip install --no-cache-dir msgpack pyelftools
+COPY vsprivacy.py /patch/vsprivacy.py
+COPY --from=builder /verysync/verysync /patch/verysync.in
+RUN python3 /patch/vsprivacy.py /patch/verysync.in /patch/verysync \
+      --crash-stack-mode "${CRASH_STACK_MODE}"
+
+# vsprivacy.py currently supports linux-amd64 only, so pin the final image
+# platform even when the build host is a different architecture.
+FROM --platform=linux/amd64 gcr.io/distroless/static-debian13
 WORKDIR /app/
 COPY --from=builder --chmod=0775 /data /data
 COPY --from=builder --chmod=0775 /data/.config /data/.config
-COPY --from=builder --chmod=0755 /verysync/verysync-linux-*-*/verysync /usr/bin/verysync
+COPY --from=patcher --chmod=0755 /patch/verysync /usr/bin/verysync
+COPY --from=runtime-helper --chmod=0755 /out/vsprivacy-runtime /usr/bin/vsprivacy-runtime
 
-ENTRYPOINT ["/usr/bin/verysync", "--no-browser", "-home", "/data/.config", "-gui-address", ":8886"]
+# The helper applies folder/device config decoys, sanitizes pending panic logs,
+# starts the local usage proxy, and supervises verysync.  The usage URL compiled
+# into verysync is http://127.0.0.1:1808/newdata?x=; only the randomized fake
+# report built by the helper is forwarded to the vendor.
+#
+# --no-upgrade is belt-and-braces: the patched binary itself also disables
+# automatic upgrades and the helper rewrites autoUpgradeIntervalH to 0.
+ENTRYPOINT ["/usr/bin/vsprivacy-runtime", "run", "--binary", "/usr/bin/verysync", "--home", "/data/.config", "--", "--no-browser", "--no-upgrade", "-home", "/data/.config", "-gui-address", ":8886"]
