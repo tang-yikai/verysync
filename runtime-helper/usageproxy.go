@@ -167,6 +167,12 @@ func (p *usageProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status, body, ctype, err := p.forward(r, fakeBody)
 	if err != nil {
 		p.logger.Printf("usage report forward failed: %v", err)
+		if strings.Contains(err.Error(), "certificate is valid for") {
+			p.logger.Printf(
+				"TLS hostname mismatch; the real report was NOT forwarded. The vendor's certificate does not match the configured forward URL. Override --usage-forward-url or %s if you trust the certificate's hostname.",
+				envUsageForwardURL,
+			)
+		}
 		errBody, _ := json.Marshal(map[string]string{"error": err.Error()})
 		writeUsageResponse(w, http.StatusBadGateway, errBody, "application/json")
 		p.maybeStop()

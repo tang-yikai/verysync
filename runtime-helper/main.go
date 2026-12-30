@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	helperVersion        = "1.0.0"
+	helperVersion        = "1.1.0"
 	defaultRuntimeBinary = "/usr/bin/verysync"
 	defaultRuntimeHome   = "/data/.config"
 )
@@ -151,14 +151,14 @@ func cmdPrepareConfig(args []string) int {
 	fs.SetOutput(os.Stderr)
 	home := fs.String("home", defaultRuntimeHome, "verysync config home")
 	config := fs.String("config", "", "setting.dat path (default <home>/setting.dat)")
-	fakePrefix := fs.String("fake-path-prefix", defaultFakePath, "fake prefix used for folder labels")
-	fakeDevice := fs.String("fake-device-name", defaultDeviceName, "fake device name")
+	fakePrefix := fs.String("fake-path-prefix", envDefault(envFakePathPrefix, ""), "fake home prefix; default: random per-host /home/<callsign>/Sync")
+	fakeDevice := fs.String("fake-device-name", envDefault(envFakeDeviceName, ""), "fake device name; default: random per-host callsign")
 	if ok, code := parseFlagSet(fs, args); !ok {
 		return code
 	}
 
 	cfgPath := resolveConfigPath(*home, *config)
-	_, res, err := prepareRuntimeConfig(*home, cfgPath, *fakePrefix, *fakeDevice)
+	st, res, err := prepareRuntimeConfig(*home, cfgPath, *fakePrefix, *fakeDevice)
 	if err != nil {
 		log.Printf("prepare-config: %v", err)
 		return 1
@@ -167,8 +167,8 @@ func cmdPrepareConfig(args []string) int {
 		fmt.Printf("no setting.dat at %s; nothing to prepare\n", cfgPath)
 		return 0
 	}
-	fmt.Printf("prepared %s: folders=%d config_changed=%t state_changed=%t\n",
-		cfgPath, res.FolderCount, res.ConfigChanged, res.StateChanged)
+	fmt.Printf("prepared %s: folders=%d config_changed=%t state_changed=%t fake_device=%s fake_home=%s\n",
+		cfgPath, res.FolderCount, res.ConfigChanged, res.StateChanged, st.Device.FakeName, st.FakePathPrefix)
 	return 0
 }
 
@@ -223,7 +223,7 @@ func cmdUsageProxy(args []string) int {
 	fs := flag.NewFlagSet("usage-proxy", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	listen := fs.String("listen", defaultUsageListen, "listen address")
-	forward := fs.String("forward-url", defaultForwardURL, "forward URL for fake reports")
+	forward := fs.String("forward-url", envDefault(envUsageForwardURL, defaultForwardURL), "forward URL for fake reports")
 	dryRun := fs.Bool("dry-run", false, "print fake reports instead of forwarding")
 	once := fs.Bool("once", false, "serve one request and exit")
 	timeoutSec := fs.Int("timeout", 30, "upstream timeout in seconds")
@@ -260,10 +260,10 @@ func cmdRun(args []string) int {
 	home := fs.String("home", defaultRuntimeHome, "config/data home")
 	config := fs.String("config", "", "setting.dat path (default <home>/setting.dat)")
 	dataDir := fs.String("data-dir", "", "directory with panic-*.log (default <home>)")
-	fakePrefix := fs.String("fake-path-prefix", defaultFakePath, "fake prefix used for folder labels")
-	fakeDevice := fs.String("fake-device-name", defaultDeviceName, "fake device name")
+	fakePrefix := fs.String("fake-path-prefix", envDefault(envFakePathPrefix, ""), "fake home prefix; default: random per-host /home/<callsign>/Sync")
+	fakeDevice := fs.String("fake-device-name", envDefault(envFakeDeviceName, ""), "fake device name; default: random per-host callsign")
 	usageListen := fs.String("usage-listen", defaultUsageListen, "local usage proxy listen address")
-	usageForward := fs.String("usage-forward-url", defaultForwardURL, "where fake usage reports are forwarded")
+	usageForward := fs.String("usage-forward-url", envDefault(envUsageForwardURL, defaultForwardURL), "where fake usage reports are forwarded")
 	usageDryRun := fs.Bool("usage-dry-run", false, "print fake usage reports and do not forward them")
 	noUsageProxy := fs.Bool("no-usage-proxy", false, "do not start the usage proxy")
 	usageTimeout := fs.Int("usage-timeout", 30, "upstream usage report timeout in seconds")
@@ -314,12 +314,12 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
-	if _, res, err := prepareRuntimeConfig(*home, cfgPath, *fakePrefix, *fakeDevice); err != nil {
+	if st, res, err := prepareRuntimeConfig(*home, cfgPath, *fakePrefix, *fakeDevice); err != nil {
 		logger.Printf("config decoy preparation failed: %v; refusing to start", err)
 		return 1
 	} else if res.ConfigFound {
-		logger.Printf("config decoys ready (folders=%d, config_changed=%t, state_changed=%t)",
-			res.FolderCount, res.ConfigChanged, res.StateChanged)
+		logger.Printf("config decoys ready (folders=%d, config_changed=%t, state_changed=%t, fake_device=%s, fake_home=%s)",
+			res.FolderCount, res.ConfigChanged, res.StateChanged, st.Device.FakeName, st.FakePathPrefix)
 	} else {
 		logger.Printf("no setting.dat yet; folder decoys will be applied on the next start")
 	}

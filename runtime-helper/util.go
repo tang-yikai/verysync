@@ -9,12 +9,22 @@ import (
 )
 
 const (
-	defaultUsageURL    = "http://127.0.0.1:1808/newdata?x="
-	defaultUsageListen = "127.0.0.1:1808"
-	defaultForwardURL  = "https://data.verysync.cn/newdata"
-	defaultFakePath    = "/home/alice/Sync"
-	defaultDeviceName  = "workstation"
+	defaultUsageURL      = "http://127.0.0.1:1808/newdata?x="
+	defaultUsageListen   = "127.0.0.1:1808"
+	defaultForwardURL    = "https://data.verysync.cn/newdata"
+	legacyFakePath       = "/home/alice/Sync"
+	legacyFakeDeviceName = "workstation"
+	envUsageForwardURL   = "VSPRIVACY_USAGE_FORWARD_URL"
+	envFakeDeviceName    = "VSPRIVACY_FAKE_DEVICE_NAME"
+	envFakePathPrefix    = "VSPRIVACY_FAKE_PATH_PREFIX"
 )
+
+func envDefault(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)

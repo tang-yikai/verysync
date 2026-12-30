@@ -14,13 +14,13 @@ const testFolderPath = "/srv/private/documents"
 const testFolderLabel = "My Secret Folder"
 const testUsageURL = "https://data.verysync.cn/newdata"
 
-func writeSyntheticConfig(t *testing.T, home, carrier string) []byte {
+func writeSyntheticConfigFields(t *testing.T, home, label, carrier, deviceName string) []byte {
 	t.Helper()
 	root := map[string]any{
 		"2": []any{
 			map[string]any{
 				"1":  testFolderID,
-				"2":  testFolderLabel,
+				"2":  label,
 				"4":  testFolderPath,
 				"25": "READONLY-SECRET-1234567890",
 				"26": "READWRITE-SECRET-1234567890",
@@ -31,7 +31,7 @@ func writeSyntheticConfig(t *testing.T, home, carrier string) []byte {
 		"3": []any{
 			map[string]any{
 				"1": bytes.Repeat([]byte{0x11}, 32),
-				"2": "office-box",
+				"2": deviceName,
 			},
 		},
 		"4": map[string]any{
@@ -56,6 +56,11 @@ func writeSyntheticConfig(t *testing.T, home, carrier string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func writeSyntheticConfig(t *testing.T, home, carrier string) []byte {
+	t.Helper()
+	return writeSyntheticConfigFields(t, home, testFolderLabel, carrier, "office-box")
 }
 
 func TestPrepareRestoreConfig(t *testing.T) {
@@ -188,5 +193,176 @@ func TestPrepareConfigWithoutSettingDat(t *testing.T) {
 	}
 	if res.ConfigFound || res.FolderCount != 0 || res.ConfigChanged {
 		t.Fatalf("unexpected result for a missing config: %#v", res)
+	}
+}
+
+func TestPrepareConfigMigratesLegacyPersona(t *testing.T) {
+	home := t.TempDir()
+	const fakeCarrier = "9876543210987654321"
+	const legacyFakeFolderPath = legacyFakePath + "/Documents"
+	writeSyntheticConfigFields(t, home, legacyFakeFolderPath, fakeCarrier, legacyFakeDeviceName)
+
+	st := newRuntimeState()
+	st.Device = DeviceState{OriginalName: "office-box", FakeName: legacyFakeDeviceName}
+	st.Folders[testFolderID] = FolderState{
+		OriginalLabel:   testFolderLabel,
+		OriginalEncrypt: "",
+		FakePath:        legacyFakeFolderPath,
+		FakeFolderID:    fakeCarrier,
+	}
+	if err := saveRuntimeState(home, st); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(home, "setting.dat")
+	_, res, err := prepareRuntimeConfig(home, cfgPath, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.ConfigChanged || !res.StateChanged {
+		t.Fatalf("legacy persona was not migrated: %#v", res)
+	}
+
+	st2, source, err := loadRuntimeState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source != "runtime" {
+		t.Fatalf("state source=%q", source)
+	}
+	if !regexp.MustCompile(`^[A-Za-z]+-[A-HJ-NP-Z2-9]{3}$`).MatchString(st2.FakePersona) {
+		t.Fatalf("unexpected fake persona %q", st2.FakePersona)
+	}
+	if st2.Device.FakeName != st2.FakePersona {
+		t.Fatalf("device fake name=%q, persona=%q", st2.Device.FakeName, st2.FakePersona)
+	}
+	if st2.Device.OriginalName != "office-box" {
+		t.Fatalf("original device name=%q", st2.Device.OriginalName)
+	}
+	wantPrefix := fakePathPrefixForPersona(st2.FakePersona)
+	if st2.FakePathPrefix != wantPrefix {
+		t.Fatalf("fake path prefix=%q, want %q", st2.FakePathPrefix, wantPrefix)
+	}
+	fs := st2.Folders[testFolderID]
+	if fs.FakePath != wantPrefix+"/Documents" {
+		t.Fatalf("fake folder path=%q", fs.FakePath)
+	}
+	if fs.OriginalLabel != testFolderLabel || fs.FakeFolderID != fakeCarrier {
+		t.Fatalf("folder originals changed: %#v", fs)
+	}
+
+	cfg, err := loadSettingConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := cfg.root["2"].([]any)[0].(map[string]any)
+	if folder["2"] != fs.FakePath {
+		t.Fatalf("config label=%v, want %q", folder["2"], fs.FakePath)
+	}
+	if folder["44"] != fakeCarrier {
+		t.Fatalf("carrier changed: %v", folder["44"])
+	}
+	device := cfg.root["3"].([]any)[0].(map[string]any)
+	if device["2"] != st2.FakePersona {
+		t.Fatalf("config device name=%v, want %q", device["2"], st2.FakePersona)
+	}
+
+	_, res2, err := prepareRuntimeConfig(home, cfgPath, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.ConfigChanged || res2.StateChanged {
+		t.Fatalf("second prepare was not idempotent after migration: %#v", res2)
+	}
+}
+
+func TestPrepareConfigPreservesCustomNames(t *testing.T) {
+	home := t.TempDir()
+	const fakeCarrier = "9876543210987654321"
+	const customDevice = "my-node"
+	const customPrefix = "/srv/fake-home"
+	writeSyntheticConfigFields(t, home, customPrefix+"/Documents", fakeCarrier, customDevice)
+
+	st := newRuntimeState()
+	st.FakePathPrefix = customPrefix
+	st.Device = DeviceState{OriginalName: "office-box", FakeName: customDevice}
+	st.Folders[testFolderID] = FolderState{
+		OriginalLabel:   testFolderLabel,
+		OriginalEncrypt: "",
+		FakePath:        customPrefix + "/Documents",
+		FakeFolderID:    fakeCarrier,
+	}
+	if err := saveRuntimeState(home, st); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(home, "setting.dat")
+	if _, _, err := prepareRuntimeConfig(home, cfgPath, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	st2, _, err := loadRuntimeState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Device.FakeName != customDevice || st2.FakePathPrefix != customPrefix {
+		t.Fatalf("custom names were overwritten: device=%q prefix=%q", st2.Device.FakeName, st2.FakePathPrefix)
+	}
+	cfg, err := loadSettingConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := cfg.root["2"].([]any)[0].(map[string]any)
+	if folder["2"] != customPrefix+"/Documents" {
+		t.Fatalf("custom folder label overwritten: %v", folder["2"])
+	}
+	device := cfg.root["3"].([]any)[0].(map[string]any)
+	if device["2"] != customDevice {
+		t.Fatalf("custom device name overwritten: %v", device["2"])
+	}
+}
+
+func TestPrepareConfigExplicitNamesOverride(t *testing.T) {
+	home := t.TempDir()
+	writeSyntheticConfig(t, home, "")
+	cfgPath := filepath.Join(home, "setting.dat")
+	if _, _, err := prepareRuntimeConfig(home, cfgPath, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := prepareRuntimeConfig(home, cfgPath, "/srv/explicit", "explicit-node"); err != nil {
+		t.Fatal(err)
+	}
+	st, _, err := loadRuntimeState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Device.FakeName != "explicit-node" || st.FakePathPrefix != "/srv/explicit" {
+		t.Fatalf("explicit names not applied: device=%q prefix=%q", st.Device.FakeName, st.FakePathPrefix)
+	}
+	if st.Folders[testFolderID].FakePath != "/srv/explicit/Documents" {
+		t.Fatalf("folder fake path not rebased: %q", st.Folders[testFolderID].FakePath)
+	}
+	_, res, err := prepareRuntimeConfig(home, cfgPath, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ConfigChanged || res.StateChanged {
+		t.Fatalf("explicit names were not preserved: %#v", res)
+	}
+}
+
+func TestRebaseFakePath(t *testing.T) {
+	cases := []struct {
+		old  string
+		pre  string
+		want string
+	}{
+		{"/home/alice/Sync/Documents", "/home/Alice-7K2/Sync", "/home/Alice-7K2/Sync/Documents"},
+		{"/home/Alice-7K2/Sync/Documents", "/home/Alice-7K2/Sync", "/home/Alice-7K2/Sync/Documents"},
+		{"", "/home/Alice-7K2/Sync", ""},
+	}
+	for _, tc := range cases {
+		if got := rebaseFakePath(tc.old, tc.pre); got != tc.want {
+			t.Fatalf("rebaseFakePath(%q, %q)=%q, want %q", tc.old, tc.pre, got, tc.want)
+		}
 	}
 }

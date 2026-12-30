@@ -24,6 +24,79 @@ var fakeFolderNames = []string{
 	"Documents", "Photos", "Work", "Backup", "Archive", "Media", "Projects", "Files",
 }
 
+var fakePersonaBases = []string{
+	"Alice", "Bob", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+	"India", "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa",
+	"Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey",
+	"Xray", "Yankee", "Zulu",
+}
+
+const fakePersonaSuffixAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+func randomFakePersona() (string, error) {
+	baseIndex, err := rand.Int(rand.Reader, big.NewInt(int64(len(fakePersonaBases))))
+	if err != nil {
+		return "", err
+	}
+	base := fakePersonaBases[baseIndex.Int64()]
+	suffix := make([]byte, 3)
+	for i := range suffix {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(fakePersonaSuffixAlphabet))))
+		if err != nil {
+			return "", err
+		}
+		suffix[i] = fakePersonaSuffixAlphabet[n.Int64()]
+	}
+	return base + "-" + string(suffix), nil
+}
+
+func fakePathPrefixForPersona(persona string) string {
+	return "/home/" + persona + "/Sync"
+}
+
+func inferFakePathPrefix(folders map[string]FolderState) string {
+	prefix := ""
+	for _, fs := range folders {
+		if fs.FakePath == "" {
+			continue
+		}
+		p := filepath.Dir(fs.FakePath)
+		if prefix == "" {
+			prefix = p
+			continue
+		}
+		if p != prefix {
+			return ""
+		}
+	}
+	return prefix
+}
+
+func rebaseFakePath(oldFake, newPrefix string) string {
+	if oldFake == "" {
+		return ""
+	}
+	if newPrefix == "" {
+		return oldFake
+	}
+	if oldFake == newPrefix || strings.HasPrefix(oldFake, newPrefix+"/") {
+		return oldFake
+	}
+	base := filepath.Base(oldFake)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = fakeFolderNames[0]
+	}
+	return strings.TrimRight(newPrefix, "/") + "/" + base
+}
+
+func cloneFolderStates(in map[string]FolderState) map[string]FolderState {
+	out := make(map[string]FolderState, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 type FolderState struct {
 	OriginalLabel   string `json:"original_label"`
 	OriginalEncrypt string `json:"original_encrypt"`
@@ -49,10 +122,12 @@ type OptionsState struct {
 }
 
 type RuntimeState struct {
-	Version int                    `json:"version"`
-	Device  DeviceState            `json:"device"`
-	Folders map[string]FolderState `json:"folders"`
-	Options OptionsState           `json:"options"`
+	Version        int                    `json:"version"`
+	FakePersona    string                 `json:"fake_persona,omitempty"`
+	FakePathPrefix string                 `json:"fake_path_prefix,omitempty"`
+	Device         DeviceState            `json:"device"`
+	Folders        map[string]FolderState `json:"folders"`
+	Options        OptionsState           `json:"options"`
 }
 
 type settingConfig struct {
@@ -273,9 +348,11 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 	if err != nil {
 		return nil, prepareResult{}, err
 	}
-	oldFolders := st.Folders
+	oldFolders := cloneFolderStates(st.Folders)
 	oldDevice := st.Device
 	oldOptions := st.Options
+	oldPersona := st.FakePersona
+	oldPrefix := st.FakePathPrefix
 	res := prepareResult{StateSource: source}
 
 	cfg, err := loadSettingConfig(configPath)
@@ -292,20 +369,84 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 		st.Version = runtimeStateVersion
 	}
 
+	// One stable callsign-like persona per host.  It is used for the local
+	// device name and the default fake home prefix so peers get distinct
+	// names instead of every container advertising the same string.
+	if st.FakePersona == "" {
+		persona, err := randomFakePersona()
+		if err != nil {
+			return st, res, fmt.Errorf("generate fake persona: %w", err)
+		}
+		st.FakePersona = persona
+	}
+
+	// Resolve the fake device name.  Empty means "use the persona", except
+	// that custom names already stored in state are preserved.
+	oldFakeName := st.Device.FakeName
+	newFakeName := fakeDeviceName
+	if newFakeName == "" {
+		if oldFakeName == "" || oldFakeName == legacyFakeDeviceName {
+			newFakeName = st.FakePersona
+		} else {
+			newFakeName = oldFakeName
+		}
+	}
+	st.Device.FakeName = newFakeName
+
 	// Device name.
 	localDev, _ := findLocalDevice(cfg.root, home)
 	if localDev != nil {
 		current, _ := mapString(localDev, "2")
-		if st.Device.FakeName == "" {
-			st.Device.FakeName = fakeDeviceName
-		}
-		if current != st.Device.FakeName {
-			if current != st.Device.OriginalName {
+		if current != newFakeName {
+			// Do not treat the previous decoy name as the real name during a
+			// persona migration.
+			if current != st.Device.OriginalName && current != oldFakeName {
 				st.Device.OriginalName = current
 			}
-			localDev["2"] = st.Device.FakeName
+			localDev["2"] = newFakeName
 			configChanged = true
 		}
+	}
+
+	// Resolve the fake home prefix.  Old state without an explicit prefix is
+	// inferred from the stored fake paths; the legacy /home/alice/Sync values
+	// are migrated to /home/<persona>/Sync.  Explicit custom prefixes are
+	// preserved.  A non-empty CLI/env value overrides and rebases everything.
+	inferredPrefix := inferFakePathPrefix(st.Folders)
+	oldFakePaths := make(map[string]string, len(st.Folders))
+	for fid, fs := range st.Folders {
+		if fs.FakePath != "" {
+			oldFakePaths[fid] = fs.FakePath
+		}
+	}
+	newPrefix := fakePathPrefix
+	if newPrefix == "" {
+		switch {
+		case oldPrefix == "":
+			if inferredPrefix == "" || inferredPrefix == legacyFakePath {
+				newPrefix = fakePathPrefixForPersona(st.FakePersona)
+			} else {
+				newPrefix = inferredPrefix
+			}
+		case oldPrefix == legacyFakePath:
+			newPrefix = fakePathPrefixForPersona(st.FakePersona)
+		default:
+			newPrefix = oldPrefix
+		}
+	}
+	if newPrefix != oldPrefix {
+		// If we merely adopted an already-custom inferred prefix, there is
+		// nothing to rebase.
+		if !(inferredPrefix != "" && inferredPrefix == newPrefix) {
+			for fid, fs := range st.Folders {
+				if fs.FakePath == "" {
+					continue
+				}
+				fs.FakePath = rebaseFakePath(fs.FakePath, newPrefix)
+				st.Folders[fid] = fs
+			}
+		}
+		st.FakePathPrefix = newPrefix
 	}
 
 	// Existing fake ids and real folder ids are used for uniqueness.
@@ -353,7 +494,8 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 				if currentEnc != existing.FakeFolderID {
 					if existing.OriginalEncrypt != "" {
 						return st, res, fmt.Errorf(
-							"folder %s: encryptPasswod is non-empty and no decoy carrier is available", fid)
+							"folder %s: encryptPasswod is non-empty and no decoy carrier is available; check %s",
+							fid, filepath.Join(home, runtimeStateDir, runtimeStateFile))
 					}
 					if currentEnc != existing.OriginalEncrypt {
 						return st, res, fmt.Errorf(
@@ -361,7 +503,11 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 					}
 				}
 				if currentLabel != existing.FakePath && currentLabel != existing.OriginalLabel {
-					existing.OriginalLabel = currentLabel
+					// During a prefix migration the old decoy path must not be
+					// mistaken for a user-chosen real label.
+					if oldFake, ok := oldFakePaths[fid]; !ok || currentLabel != oldFake {
+						existing.OriginalLabel = currentLabel
+					}
 				}
 				if currentLabel != existing.FakePath {
 					fm["2"] = existing.FakePath
@@ -377,9 +523,10 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 
 			if currentEnc != "" {
 				return st, res, fmt.Errorf(
-					"folder %s: encryptPasswod is non-empty; refusing to use it as decoy carrier", fid)
+					"folder %s: encryptPasswod is non-empty; refusing to use it as decoy carrier (restore %s instead of deleting .privacy if this folder was previously prepared)",
+					fid, filepath.Join(home, runtimeStateDir, runtimeStateFile))
 			}
-			fakePath := fakeFolderPath(fakePathPrefix, idx, realPath)
+			fakePath := fakeFolderPath(newPrefix, idx, realPath)
 			fakeID, err := randomFolderID(usedIDs)
 			if err != nil {
 				return st, res, err
@@ -440,7 +587,9 @@ func prepareRuntimeConfig(home, configPath string, fakePathPrefix, fakeDeviceNam
 	stateChanged := source != "runtime" ||
 		!reflect.DeepEqual(oldFolders, st.Folders) ||
 		oldDevice != st.Device ||
-		oldOptions != st.Options
+		oldOptions != st.Options ||
+		oldPersona != st.FakePersona ||
+		oldPrefix != st.FakePathPrefix
 	// Persist the state before rewriting the config.  If the config write
 	// fails, the next start still knows the intended decoys and originals and
 	// can retry without misclassifying an already-written carrier as real.
